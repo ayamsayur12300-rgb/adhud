@@ -1,0 +1,439 @@
+name: build-adhud
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tulis source code
+        run: |
+          mkdir -p native java/com/adhud out
+          cat > native/adhud.cpp <<'ADHUD_CPP_EOF'
+          // Angle Counter + Drift Point (FR Legends) - native part.
+          // Hook CarMovementV2.Update lewat Dobby, baca get_driftAngle / get_speed / get_isDrifting,
+          // lalu kasih datanya ke Java lewat Native.poll().
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <pthread.h>
+          #include <unistd.h>
+          #include <time.h>
+          #include <string.h>
+          #include <android/log.h>
+
+          #define TAG "ADHUD"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+
+          extern "C" int DobbyHook(void *address, void *replace_func, void **origin_func);
+
+          struct Il2CppDomain; struct Il2CppAssembly; struct Il2CppImage; struct Il2CppClass; struct MethodInfo;
+          typedef Il2CppDomain *(*t_domain_get)();
+          typedef Il2CppAssembly **(*t_domain_get_assemblies)(const Il2CppDomain *, size_t *);
+          typedef const Il2CppImage *(*t_assembly_get_image)(const Il2CppAssembly *);
+          typedef const char *(*t_image_get_name)(const Il2CppImage *);
+          typedef Il2CppClass *(*t_class_from_name)(const Il2CppImage *, const char *, const char *);
+          typedef const MethodInfo *(*t_class_get_method)(Il2CppClass *, const char *, int);
+          typedef void *(*t_thread_attach)(Il2CppDomain *);
+
+          static void (*orig_Update)(void *, const MethodInfo *) = nullptr;
+          static float (*f_angle)(void *, const MethodInfo *) = nullptr;
+          static float (*f_speed)(void *, const MethodInfo *) = nullptr;
+          static bool (*f_drift)(void *, const MethodInfo *) = nullptr;
+          static const MethodInfo *mi_angle = nullptr, *mi_speed = nullptr, *mi_drift = nullptr;
+
+          struct Slot { void *obj; float angle, speed; bool drifting; long long ms; };
+          static Slot g_slots[6];
+          static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+
+          static long long now_ms() {
+              timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+              return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+          }
+
+          static void record(void *self, float a, float s, bool d) {
+              pthread_mutex_lock(&g_mu);
+              int idx = -1, oldest = 0;
+              for (int i = 0; i < 6; i++) {
+                  if (g_slots[i].obj == self) { idx = i; break; }
+                  if (g_slots[i].ms < g_slots[oldest].ms) oldest = i;
+              }
+              if (idx < 0) idx = oldest;
+              g_slots[idx].obj = self; g_slots[idx].angle = a; g_slots[idx].speed = s;
+              g_slots[idx].drifting = d; g_slots[idx].ms = now_ms();
+              pthread_mutex_unlock(&g_mu);
+          }
+
+          static void my_Update(void *self, const MethodInfo *m) {
+              if (orig_Update) orig_Update(self, m);
+              if (!self || !f_angle || !f_speed) return;
+              float a = f_angle(self, mi_angle);
+              float s = f_speed(self, mi_speed);
+              bool d = f_drift ? f_drift(self, mi_drift) : false;
+              record(self, a, s, d);
+          }
+
+          static void *install_thread(void *) {
+              void *h = nullptr;
+              for (int i = 0; i < 600 && !h; i++) { h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD); if (!h) sleep(1); }
+              if (!h) { LOGI("libil2cpp.so tidak ketemu"); return nullptr; }
+              sleep(5);
+              auto domain_get = (t_domain_get)dlsym(h, "il2cpp_domain_get");
+              auto get_asms = (t_domain_get_assemblies)dlsym(h, "il2cpp_domain_get_assemblies");
+              auto asm_img = (t_assembly_get_image)dlsym(h, "il2cpp_assembly_get_image");
+              auto img_name = (t_image_get_name)dlsym(h, "il2cpp_image_get_name");
+              auto cls_from = (t_class_from_name)dlsym(h, "il2cpp_class_from_name");
+              auto cls_method = (t_class_get_method)dlsym(h, "il2cpp_class_get_method_from_name");
+              auto attach = (t_thread_attach)dlsym(h, "il2cpp_thread_attach");
+              if (!domain_get || !get_asms || !asm_img || !img_name || !cls_from || !cls_method) { LOGI("API il2cpp tidak lengkap"); return nullptr; }
+              Il2CppDomain *dom = domain_get();
+              if (attach) attach(dom);
+              for (int tries = 0; tries < 120; tries++) {
+                  size_t n = 0; Il2CppAssembly **as = get_asms(dom, &n);
+                  for (size_t i = 0; i < n; i++) {
+                      const Il2CppImage *img = asm_img(as[i]);
+                      const char *nm = img_name(img);
+                      if (!nm || strncmp(nm, "Assembly-CSharp", 15) != 0) continue;
+                      Il2CppClass *k = cls_from(img, "", "CarMovementV2");
+                      if (!k) continue;
+                      const MethodInfo *up = cls_method(k, "Update", 0);
+                      mi_angle = cls_method(k, "get_driftAngle", 0);
+                      mi_speed = cls_method(k, "get_speed", 0);
+                      mi_drift = cls_method(k, "get_isDrifting", 0);
+                      if (!up || !mi_angle || !mi_speed) { LOGI("method CarMovementV2 tidak lengkap"); return nullptr; }
+                      f_angle = (float (*)(void *, const MethodInfo *)) * (void **)mi_angle;
+                      f_speed = (float (*)(void *, const MethodInfo *)) * (void **)mi_speed;
+                      if (mi_drift) f_drift = (bool (*)(void *, const MethodInfo *)) * (void **)mi_drift;
+                      void *target = *(void **)up;   // MethodInfo->methodPointer
+                      int r = DobbyHook(target, (void *)my_Update, (void **)&orig_Update);
+                      LOGI("hook Update result=%d target=%p", r, target);
+                      return nullptr;
+                  }
+                  sleep(1);
+              }
+              LOGI("CarMovementV2 tidak ketemu");
+              return nullptr;
+          }
+
+          extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *, void *) {
+              pthread_t t; pthread_create(&t, nullptr, install_thread, nullptr); pthread_detach(t);
+              return JNI_VERSION_1_6;
+          }
+
+          // out[0]=angle out[1]=speed out[2]=drifting(0/1); return true kalau ada data segar
+          extern "C" JNIEXPORT jboolean JNICALL Java_com_adhud_Native_poll(JNIEnv *env, jclass, jfloatArray out) {
+              long long t = now_ms(); int best = -1; float bs = -1.f;
+              pthread_mutex_lock(&g_mu);
+              for (int i = 0; i < 6; i++)
+                  if (g_slots[i].obj && t - g_slots[i].ms < 500 && g_slots[i].speed > bs) { bs = g_slots[i].speed; best = i; }
+              float v[3] = {0, 0, 0};
+              if (best >= 0) { v[0] = g_slots[best].angle; v[1] = g_slots[best].speed; v[2] = g_slots[best].drifting ? 1.f : 0.f; }
+              pthread_mutex_unlock(&g_mu);
+              if (best < 0) return JNI_FALSE;
+              env->SetFloatArrayRegion(out, 0, 3, v);
+              return JNI_TRUE;
+          }
+          ADHUD_CPP_EOF
+          cat > native/CMakeLists.txt <<'ADHUD_CMAKE_EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(adhud CXX)
+          set(DOBBY_GENERATE_SHARED OFF CACHE BOOL "" FORCE)
+          set(DOBBY_DEBUG OFF CACHE BOOL "" FORCE)
+          add_subdirectory(${DOBBY_DIR} dobby_build)
+          add_library(adhud SHARED adhud.cpp)
+          if(TARGET dobby_static)
+            target_link_libraries(adhud dobby_static log dl)
+          else()
+            target_link_libraries(adhud dobby log dl)
+          endif()
+          ADHUD_CMAKE_EOF
+          cat > java/com/adhud/Native.java <<'ADHUD_NATIVE_EOF'
+          package com.adhud;
+
+          public class Native {
+              static boolean loaded;
+              static {
+                  try { System.loadLibrary("adhud"); loaded = true; } catch (Throwable t) { loaded = false; }
+              }
+              public static native boolean poll(float[] out);
+          }
+          ADHUD_NATIVE_EOF
+          cat > java/com/adhud/Overlay.java <<'ADHUD_OVERLAY_EOF'
+          package com.adhud;
+
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.SystemClock;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.CompoundButton;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+
+          /** Angle counter + drift point dengan menu pengatur. Panggil Overlay.start(activity) dari onCreate game. */
+          public class Overlay {
+              // ---------- pengaturan ----------
+              static boolean angleOn = true, pointOn = true;
+              static float aX = 0.50f, aY = 0.82f, aS = 1.0f;   // angle counter: posisi (0..1) + skala
+              static float pX = 0.50f, pY = 0.12f, pS = 1.0f;   // drift point: posisi (0..1) + skala
+              static float alpha = 1.0f, minAngle = 10f, minSpeed = 5f, scoreK = 1.0f;
+
+              // ---------- state ----------
+              static boolean started;
+              static Activity act;
+              static Handler h;
+              static FrameLayout root;
+              static TextView angleTv, scoreTv;
+              static ScrollView panelScroll;
+              static SharedPreferences sp;
+              static final float[] buf = new float[3];
+              static float score, bank;
+              static int combo = 1;
+              static long lastDriftMs, bankUntilMs, lastTickMs;
+              static float driftSec;
+
+              public static void start(final Activity a) {
+                  if (started) return;
+                  started = true;
+                  act = a;
+                  h = new Handler(Looper.getMainLooper());
+                  h.postDelayed(new Runnable() {
+                      public void run() {
+                          try { build(); h.post(ticker); } catch (Throwable t) { /* jangan sampai game crash */ }
+                      }
+                  }, 4000);
+              }
+
+              static int dp(float v) {
+                  return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, act.getResources().getDisplayMetrics());
+              }
+
+              static TextView mkText() {
+                  TextView t = new TextView(act);
+                  t.setTextColor(Color.WHITE);
+                  t.setTypeface(Typeface.DEFAULT_BOLD);
+                  t.setShadowLayer(6f, 2f, 2f, Color.BLACK);
+                  t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 40);
+                  t.setClickable(false);
+                  t.setIncludeFontPadding(false);
+                  return t;
+              }
+
+              static void build() {
+                  sp = act.getSharedPreferences("adhud", 0);
+                  load();
+                  root = new FrameLayout(act);
+                  root.setClickable(false);
+                  angleTv = mkText();
+                  scoreTv = mkText();
+                  root.addView(angleTv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(scoreTv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  // tombol kecil buka/tutup menu
+                  final Button btn = new Button(act);
+                  btn.setText("HUD");
+                  btn.setAllCaps(false);
+                  btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                  btn.setAlpha(0.65f);
+                  FrameLayout.LayoutParams bl = new FrameLayout.LayoutParams(dp(58), dp(34));
+                  bl.gravity = Gravity.TOP | Gravity.LEFT;
+                  bl.leftMargin = dp(6); bl.topMargin = dp(6);
+                  root.addView(btn, bl);
+
+                  // panel menu
+                  LinearLayout panel = new LinearLayout(act);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.setBackgroundColor(Color.argb(225, 20, 20, 24));
+                  panel.setPadding(dp(12), dp(10), dp(12), dp(10));
+                  TextView title = new TextView(act);
+                  title.setText("Angle Counter + Drift Point");
+                  title.setTextColor(Color.WHITE);
+                  title.setTypeface(Typeface.DEFAULT_BOLD);
+                  panel.addView(title);
+                  panel.addView(check("Angle counter ON/OFF", angleOn, new CompoundButton.OnCheckedChangeListener() {
+                      public void onCheckedChanged(CompoundButton b, boolean c) { angleOn = c; }
+                  }));
+                  panel.addView(seek("angle  posisi X", (int) (aX * 100), 100, new Cb() { public void set(int v) { aX = v / 100f; } }));
+                  panel.addView(seek("angle  posisi Y", (int) (aY * 100), 100, new Cb() { public void set(int v) { aY = v / 100f; } }));
+                  panel.addView(seek("angle  besar", (int) (aS * 50), 150, new Cb() { public void set(int v) { aS = Math.max(0.2f, v / 50f); } }));
+                  panel.addView(check("Drift point ON/OFF", pointOn, new CompoundButton.OnCheckedChangeListener() {
+                      public void onCheckedChanged(CompoundButton b, boolean c) { pointOn = c; }
+                  }));
+                  panel.addView(seek("point  posisi X", (int) (pX * 100), 100, new Cb() { public void set(int v) { pX = v / 100f; } }));
+                  panel.addView(seek("point  posisi Y", (int) (pY * 100), 100, new Cb() { public void set(int v) { pY = v / 100f; } }));
+                  panel.addView(seek("point  besar", (int) (pS * 50), 150, new Cb() { public void set(int v) { pS = Math.max(0.2f, v / 50f); } }));
+                  panel.addView(seek("transparan", (int) (alpha * 100), 100, new Cb() { public void set(int v) { alpha = Math.max(0.1f, v / 100f); } }));
+                  panel.addView(seek("sudut minimum", (int) minAngle, 40, new Cb() { public void set(int v) { minAngle = Math.max(2, v); } }));
+                  panel.addView(seek("kecepatan min", (int) minSpeed, 60, new Cb() { public void set(int v) { minSpeed = v; } }));
+                  panel.addView(seek("faktor skor", (int) (scoreK * 10), 100, new Cb() { public void set(int v) { scoreK = Math.max(0.1f, v / 10f); } }));
+
+                  LinearLayout row = new LinearLayout(act);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  Button save = new Button(act); save.setText("Simpan");
+                  Button reset = new Button(act); reset.setText("Reset posisi");
+                  Button close = new Button(act); close.setText("Tutup");
+                  row.addView(save); row.addView(reset); row.addView(close);
+                  panel.addView(row);
+
+                  panelScroll = new ScrollView(act);
+                  panelScroll.addView(panel);
+                  panelScroll.setVisibility(View.GONE);
+                  FrameLayout.LayoutParams pl = new FrameLayout.LayoutParams(dp(330), ViewGroup.LayoutParams.WRAP_CONTENT);
+                  pl.gravity = Gravity.TOP | Gravity.LEFT;
+                  pl.leftMargin = dp(6); pl.topMargin = dp(44);
+                  root.addView(panelScroll, pl);
+
+                  btn.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) { toggle(); }
+                  });
+                  close.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) { toggle(); save(); }
+                  });
+                  save.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) { save(); }
+                  });
+                  reset.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          aX = 0.50f; aY = 0.82f; aS = 1.0f; pX = 0.50f; pY = 0.12f; pS = 1.0f; alpha = 1.0f;
+                          save();
+                      }
+                  });
+                  act.addContentView(root, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+              }
+
+              static void toggle() {
+                  panelScroll.setVisibility(panelScroll.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                  // batasi tinggi panel supaya muat di layar landscape
+                  ViewGroup.LayoutParams lp = panelScroll.getLayoutParams();
+                  lp.height = Math.max(dp(120), root.getHeight() - dp(54));
+                  panelScroll.setLayoutParams(lp);
+              }
+
+              interface Cb { void set(int v); }
+
+              static View check(String label, boolean on, CompoundButton.OnCheckedChangeListener l) {
+                  CheckBox c = new CheckBox(act);
+                  c.setText(label);
+                  c.setTextColor(Color.WHITE);
+                  c.setChecked(on);
+                  c.setOnCheckedChangeListener(l);
+                  return c;
+              }
+
+              static View seek(String label, int prog, int max, final Cb cb) {
+                  LinearLayout box = new LinearLayout(act);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  TextView t = new TextView(act);
+                  t.setText(label);
+                  t.setTextColor(Color.LTGRAY);
+                  t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                  SeekBar s = new SeekBar(act);
+                  s.setMax(max);
+                  s.setProgress(Math.max(0, Math.min(max, prog)));
+                  s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar sb, int p, boolean fromUser) { if (fromUser) cb.set(p); }
+                      public void onStartTrackingTouch(SeekBar sb) { }
+                      public void onStopTrackingTouch(SeekBar sb) { }
+                  });
+                  box.addView(t);
+                  box.addView(s);
+                  return box;
+              }
+
+              // ---------- loop tiap ~33 ms ----------
+              static final Runnable ticker = new Runnable() {
+                  public void run() {
+                      try { tick(); } catch (Throwable t) { }
+                      h.postDelayed(this, 33);
+                  }
+              };
+
+              static void tick() {
+                  long now = SystemClock.uptimeMillis();
+                  float dt = lastTickMs == 0 ? 0.033f : Math.min(0.2f, (now - lastTickMs) / 1000f);
+                  lastTickMs = now;
+                  boolean valid = Native.loaded && Native.poll(buf);
+                  float angle = valid ? buf[0] : 0f, speed = valid ? buf[1] : 0f;
+                  float a = Math.abs(angle);
+                  boolean reversing = false;
+                  boolean drifting = valid && a >= minAngle && a <= 120f && speed >= minSpeed && !reversing;
+                  if (drifting) {
+                      lastDriftMs = now;
+                      driftSec += dt;
+                      combo = 1 + Math.min(9, (int) (driftSec / 4f));
+                      score += (a / 45f) * speed * 0.3f * scoreK * combo * dt;
+                  } else if (score > 0f && now - lastDriftMs > 800) {
+                      bank = score; bankUntilMs = now + 3000; score = 0f; driftSec = 0f; combo = 1;
+                  }
+
+                  int W = root.getWidth(), H2 = root.getHeight();
+                  angleTv.setVisibility(angleOn ? View.VISIBLE : View.GONE);
+                  angleTv.setAlpha(alpha);
+                  angleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 40 * aS);
+                  angleTv.setText(Math.round(angle) + "\u00B0");
+                  int c1 = a < minAngle ? Color.argb(180, 255, 255, 255)
+                          : Color.rgb(255, (int) (255 - Math.min(1f, Math.max(0f, (a - 20f) / 50f)) * 190f), (int) (255 - Math.min(1f, Math.max(0f, (a - 20f) / 50f)) * 200f));
+                  angleTv.setTextColor(c1);
+                  angleTv.setX(aX * W - angleTv.getWidth() / 2f);
+                  angleTv.setY(aY * H2 - angleTv.getHeight() / 2f);
+
+                  boolean showScore = pointOn && (score > 1f || now < bankUntilMs);
+                  scoreTv.setVisibility(showScore ? View.VISIBLE : View.GONE);
+                  scoreTv.setAlpha(alpha);
+                  scoreTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 40 * pS);
+                  if (score > 1f) { scoreTv.setText(Math.round(score) + (combo > 1 ? "  x" + combo : "")); scoreTv.setTextColor(Color.WHITE); }
+                  else { scoreTv.setText(String.valueOf(Math.round(bank))); scoreTv.setTextColor(Color.rgb(150, 255, 150)); }
+                  scoreTv.setX(pX * W - scoreTv.getWidth() / 2f);
+                  scoreTv.setY(pY * H2 - scoreTv.getHeight() / 2f);
+              }
+
+              // ---------- simpan / muat ----------
+              static void save() {
+                  if (sp == null) return;
+                  sp.edit().putBoolean("aOn", angleOn).putBoolean("pOn", pointOn)
+                          .putFloat("aX", aX).putFloat("aY", aY).putFloat("aS", aS)
+                          .putFloat("pX", pX).putFloat("pY", pY).putFloat("pS", pS)
+                          .putFloat("alpha", alpha).putFloat("minA", minAngle).putFloat("minS", minSpeed).putFloat("k", scoreK).apply();
+              }
+
+              static void load() {
+                  angleOn = sp.getBoolean("aOn", true); pointOn = sp.getBoolean("pOn", true);
+                  aX = sp.getFloat("aX", aX); aY = sp.getFloat("aY", aY); aS = sp.getFloat("aS", aS);
+                  pX = sp.getFloat("pX", pX); pY = sp.getFloat("pY", pY); pS = sp.getFloat("pS", pS);
+                  alpha = sp.getFloat("alpha", alpha); minAngle = sp.getFloat("minA", minAngle);
+                  minSpeed = sp.getFloat("minS", minSpeed); scoreK = sp.getFloat("k", scoreK);
+              }
+          }
+          ADHUD_OVERLAY_EOF
+
+      - name: Ambil Dobby (library hook)
+        run: git clone --depth 1 https://github.com/jmpews/Dobby.git Dobby
+      - name: Compile library native (arm64)
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d $ANDROID_HOME/ndk/* | sort -V | tail -1)}}"
+          echo "NDK=$NDK"
+          cmake -S native -B build -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DDOBBY_DIR="$PWD/Dobby" -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j4
+          cp build/libadhud.so out/
+      - name: Compile Java jadi classes.dex
+        run: |
+          AJ=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -1)/android.jar
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          mkdir -p classes
+          javac -source 8 -target 8 -Xlint:-options -cp "$AJ" -d classes java/com/adhud/*.java
+          "$BT/d8" --lib "$AJ" --min-api 21 --output out $(find classes -name '*.class')
+          ls -la out
+      - name: Simpan hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: adhud-files
+          path: out/
